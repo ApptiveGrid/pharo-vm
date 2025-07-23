@@ -255,7 +255,8 @@ Class {
 		'statTotalCodeSize',
 		'statTotalHeaderSize',
 		'statTotalMapSize',
-		'jitCodeZoneWriteEnabled'
+		'jitCodeZoneWriteEnabled',
+		'jitEnabled'
 	],
 	#classVars : [
 		'AnnotationConstantNames',
@@ -506,6 +507,8 @@ Cogit class >> declareCVarsIn: aCCodeGenerator [
 	aCCodeGenerator
 		var: #jitCodeZoneWriteEnabled
 		declareC: 'int jitCodeZoneWriteEnabled = 0';
+		var: #jitEnabled
+		declareC: 'int jitEnabled = 1';
 		var: #ordinarySendTrampolines
 		declareC: 'sqInt ordinarySendTrampolines[NumSendTrampolines]';
 		var: #superSendTrampolines
@@ -4441,10 +4444,11 @@ Cogit >> cog: aMethodObj selector: aSelectorOop [
 	<api>
 	<returnTypeC: #'CogMethod *'>
 	<var: #startTime type: #usqLong>
+	<feature: #codeOnlyZone>
 	
 	| selector cogMethod startTime |
 	<var: #cogMethod type: #'CogMethod *'>
-	(self exclude: aMethodObj selector: aSelectorOop) ifTrue:
+	((self exclude: aMethodObj selector: aSelectorOop) or: jitEnabled not) ifTrue:
 		[^nil].
 	
 	startTime := coInterpreter ioUTCMicrosecondsNow.		
@@ -4462,8 +4466,10 @@ Cogit >> cog: aMethodObj selector: aSelectorOop [
 	receiverTags := objectMemory receiverTagBitsForMethod: methodObj.
 	cogMethod := self compileCogMethod: aSelectorOop.
 	(cogMethod asInteger between: MaxNegativeErrorCode and: -1) ifTrue:
-		[cogMethod asInteger = InsufficientCodeSpace ifTrue:
-			[coInterpreter callForCogCompiledCodeCompaction].
+		[(cogMethod asInteger = InsufficientCodeSpace) ifTrue:
+			[self disableJitForDebug
+			 "SH: line above should be removed later"
+			 "coInterpreter callForCogCompiledCodeCompaction"].
 		 ^nil].
 		
 	statCompileMethodCount := statCompileMethodCount + 1.
@@ -5268,21 +5274,6 @@ Cogit >> compileCogMethod: selector [
 ]
 
 { #category : 'compile abstract instructions' }
-Cogit >> compileEntireFullBlockMethod: numCopied [
-	"Compile the abstract instructions for the entire full block method."
-	| result |
-	self preenMethodLabel.
-	self compileFullBlockEntry.
-
-	"Frame build"
-	self compileFullBlockMethodFrameBuild: numCopied.
-	"Method body"
-	(result := self compileMethodBody) < 0 ifTrue:
-		[^result].
-	^0
-]
-
-{ #category : 'compile abstract instructions' }
 Cogit >> compileEntireMethod [
 	"Compile the abstract instructions for the entire method, including blocks."
 	| result |
@@ -5770,6 +5761,12 @@ Cogit >> disableCodeZoneWrite [
 	jitCodeZoneWriteEnabled := false
 ]
 
+{ #category : 'cog jit support' }
+Cogit >> disableJitForDebug [
+	<api>
+	jitEnabled := false.
+]
+
 { #category : 'simulation only' }
 Cogit >> doesNotUnderstand: aMessage [
 	(aMessage selector beginsWith: 'print') ifTrue:
@@ -6167,14 +6164,16 @@ Cogit >> fillInCPICHeader: pic numArgs: numArgs numCases: numCases hasMNUCase: h
 ]
 
 { #category : 'generate machine code' }
-Cogit >> fillInMethodHeader: method size: size selector: selector [
+Cogit >> fillInMethodHeader: method size: size codeSize: codeSize selector: selector [
 	<returnTypeC: #'CogMethod *'>
 	<var: #method type: #'CogMethod *'>
 	| originalMethod rawHeader |
 	<var: #originalMethod type: #'CogMethod *'>
+	<feature: #codeOnlyZone>
 	method cmType: CMMethod.
 	method objectHeader: objectMemory nullHeaderForMachineCodeMethod.
 	method blockSize: size.
+	method codeSize: codeSize.
 	method methodObject: methodObj.
 	rawHeader := coInterpreter rawHeaderOf: methodObj.
 	"If the method has already been cogged then
@@ -7519,6 +7518,7 @@ Cogit >> generateCogFullBlock [
 			It could be of the same size, but maybe the cmType could be different and the selector could be ignored." 
 			method := self fillInMethodHeader: (self cCoerceSimple: startAddress to: #'CogMethod *')
 							size: totalSize
+							codeSize: codeSize
 							selector: objectMemory nilObject.
 			method cpicHasMNUCaseOrCMIsFullBlock: true.
 			postCompileHook ifNotNil:
@@ -7537,8 +7537,9 @@ Cogit >> generateCogMethod: selector [
 	 that fixes up jumps.  When fixing up a jump the jump is not allowed to
 	 choose a smaller offset but must stick to the size set in the second pass."
 	<returnTypeC: #'CogMethod *'>
-	| codeSize headerSize mapSize totalSize startAddress result method |
+	| codeSize headerSize mapSize totalSize startAddress result method codeStartAddress codeResult |
 	<var: #method type: #'CogMethod *'>
+	<feature: #codeOnlyZone>
 
 	headerSize := self sizeof: CogMethod.
 	methodLabel address: methodZone freeStart.
@@ -7548,9 +7549,10 @@ Cogit >> generateCogMethod: selector [
 	self enableCodeZoneWriteDuring: [ 
 		codeSize := self generateInstructionsAt: methodLabel address + headerSize.
 		mapSize := self generateMapAt: nil start: methodLabel address + cmNoCheckEntryOffset].
-		statTotalCodeSize := statTotalCodeSize + codeSize.
-		statTotalMapSize := statTotalMapSize + mapSize.
-		statTotalHeaderSize := statTotalHeaderSize + headerSize.
+	
+	statTotalCodeSize := statTotalCodeSize + codeSize.
+	statTotalMapSize := statTotalMapSize + mapSize.
+	statTotalHeaderSize := statTotalHeaderSize + headerSize.
 
 	totalSize := methodZone roundUpLength: headerSize + codeSize + mapSize.
 	totalSize > MaxMethodSize ifTrue:
@@ -7569,10 +7571,18 @@ Cogit >> generateCogMethod: selector [
 			self generateMapAt: startAddress + totalSize - 1 start: startAddress + cmNoCheckEntryOffset.
 			method := self fillInMethodHeader: (self cCoerceSimple: startAddress to: #'CogMethod *')
 							size: totalSize
+							codeSize: codeSize
 							selector: selector.
 			postCompileHook ifNotNil:
 				[self perform: postCompileHook with: method.
-				 postCompileHook := nil]]  
+				 postCompileHook := nil].
+			"SH: codeOnlyZone"
+			codeStartAddress := methodZone cozFreeStart.
+			codeResult := self outputInstructionsAt: codeStartAddress.
+			self assert: codeStartAddress + codeSize = codeResult.
+			backEnd padIfPossibleWithStopsFrom: codeResult to: codeStartAddress + codeSize - 1.
+			methodZone cozFreeStart: codeStartAddress + codeSize.
+			]  
 		flushingCacheWith: [self flushICacheFrom: method asUnsignedInteger to: method asUnsignedInteger + totalSize].
 
 	^method
@@ -8338,6 +8348,7 @@ Cogit >> initialize [
 	statTotalCodeSize := 0.
 	statTotalMapSize := 0.
 	jitCodeZoneWriteEnabled := false.
+	jitEnabled := true.
 ]
 
 { #category : 'initialization' }
@@ -8349,6 +8360,21 @@ Cogit >> initializeBackend [
 	backEnd hasVarBaseRegister ifTrue:
 		[self assert: ((self registerMaskFor: VarBaseReg) noMask: CallerSavedRegisterMask)].
 	literalsManager allocateLiterals: 4; resetLiterals
+]
+
+{ #category : 'initialization' }
+Cogit >> initializeCodeOnlyZoneFrom: startAddress upTo: endAddress [
+	<api>
+
+	self enableCodeZoneWriteDuring: [
+		backEnd stopsFrom: startAddress to: endAddress - 1 ].
+
+	self
+		simulationOnly: [
+			startAddress = self class guardPageSize ifTrue: [
+				backEnd stopsFrom: 0 to: endAddress - 1 ].
+			"self initializeProcessor" ].
+	methodZone cozFreeStart: startAddress.
 ]
 
 { #category : 'initialization' }
@@ -8366,6 +8392,7 @@ Cogit >> initializeCodeZoneFrom: startAddress upTo: endAddress [
 				backEnd stopsFrom: 0 to: endAddress - 1 ].
 			self initializeProcessor ].
 	codeBase := methodZoneBase := startAddress.
+	
 	minValidCallAddress := (codeBase min: coInterpreter interpretAddress)
 		                       min: coInterpreter primitiveFailAddress.
 	methodZone manageFrom: methodZoneBase to: endAddress.

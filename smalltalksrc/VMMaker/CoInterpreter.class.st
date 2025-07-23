@@ -601,6 +601,7 @@ CoInterpreter >> addNewMethodToCache: classObj [
 
 { #category : 'image save/restore' }
 CoInterpreter >> allocateMemoryForImage: f withHeader: header [
+	<feature: #codeOnlyZone>
 
 	<var: #f type: #sqImageFile>
 	<var: #header type: #SpurImageHeaderStruct>
@@ -615,12 +616,18 @@ CoInterpreter >> allocateMemoryForImage: f withHeader: header [
 	cogCodeSize := cogCodeSize min: cogit maxCogCodeSize.
 
 	objectMemory getMemoryMap initialCodeZoneSize: cogCodeSize.
+	objectMemory getMemoryMap initialCodeOnlyZoneSize: cogCodeSize. "SH: code only zone"
 	super allocateMemoryForImage: f withHeader: header.
 	self beforeCodeZoneInitialization.
 
 	cogit
 		initializeCodeZoneFrom: objectMemory getMemoryMap codeZoneStart
-		upTo: objectMemory getMemoryMap codeZoneEnd
+		upTo: objectMemory getMemoryMap codeZoneEnd.
+		
+	"SH: code only zone"
+	cogit
+		initializeCodeOnlyZoneFrom: objectMemory getMemoryMap codeOnlyZoneStart
+		upTo: objectMemory getMemoryMap codeOnlyZoneEnd.
 ]
 
 { #category : 'trampoline support' }
@@ -789,20 +796,19 @@ CoInterpreter >> attemptToSwitchToMachineCode: bcpc [
 	<inline: false>
 	<var: #cogMethod type: #'CogMethod *'>
 	(self methodHasCogMethod: method)
+		ifTrue:[cogMethod := self cogMethodOf: method.
+		 	pc := self convertToMachineCodeFrame: cogMethod bcpc: bcpc.
+		 	self assertValidMachineCodeFrame: pc.
+		 	self push: pc.
+		 	self push: objectMemory nilObject.
+		 	self callEnilopmart: #ceEnterCogCodePopReceiverReg]
 		ifFalse: [
 			(self iframeIsBlockActivation: framePointer)
 				ifTrue: [ "Compiled block / full closure"
 					cls := self frameStackedReceiver: framePointer numArgs: (self frameNumArgs: framePointer).
 					cogit cogFullBlockMethod: method numCopied: (objectMemory numPointerSlotsOf: cls) - FullClosureFirstCopiedValueIndex]
 				ifFalse: [ "Compiled method"
-					cogit cog: method selector: objectMemory nilObject ] ].
-	(self methodHasCogMethod: method) ifTrue:
-		[cogMethod := self cogMethodOf: method.
-		 pc := self convertToMachineCodeFrame: cogMethod bcpc: bcpc.
-		 self assertValidMachineCodeFrame: pc.
-		 self push: pc.
-		 self push: objectMemory nilObject.
-		 self callEnilopmart: #ceEnterCogCodePopReceiverReg]
+					cogit cog: method selector: objectMemory nilObject ] ]
 ]
 
 { #category : 'return bytecodes' }
